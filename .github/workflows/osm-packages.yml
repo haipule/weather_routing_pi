@@ -1,0 +1,99 @@
+name: OSM Debian packages
+on:
+  push:
+    branches: [ci/fork-actions]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: osm-debian
+  cancel-in-progress: true
+jobs:
+  package:
+    if: github.repository == 'haipule/weather_routing_pi'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: bookworm, arch: x86_64}
+          - {os: ubuntu-24.04-arm, target: bookworm-arm64, arch: aarch64}
+    runs-on: ${{ matrix.os }}
+    name: Debian 12 ${{ matrix.arch }}
+    timeout-minutes: 60
+    env:
+      OCPN_TARGET: ${{ matrix.target }}
+      WX_VER: '32'
+      BUILD_GTK3: 'true'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      WEATHER_ROUTING_API_HEADER_VERSION: '1.21'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 65428e6929385489703bc93f4354a8aef1196c3b
+          submodules: true
+          persist-credentials: false
+      - name: Prepare offline test fixtures
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          git rev-parse HEAD | tee SOURCE.txt
+          mkdir tiles
+          python3 - <<'PY'
+          import hashlib,pathlib,re,subprocess
+          catalog=pathlib.Path('include/OsmCatalog.inc').read_text()
+          for tile,sha in re.findall(r'\{"(N[0123]0_W0[6789]0)",\d+,\d+,"([0-9a-f]{64})"', catalog):
+              dest=pathlib.Path('tiles')/(tile+'.dat.gz')
+              subprocess.run(['curl','-fsSL','--retry','3','-o',dest,'https://github.com/haipule/osm-shoreline-data/releases/download/2026.12/'+dest.name],check=True)
+              assert hashlib.sha256(dest.read_bytes()).hexdigest()==sha
+          assert len(list(pathlib.Path('tiles').glob('*.gz')))==13
+          PY
+      - name: Build native plugin and offline test binary
+        run: |
+          docker run --name builder -v "$PWD:/src" -w /src -e WX_VER -e BUILD_GTK3 -e WEATHER_ROUTING_API_HEADER_VERSION -e OCPN_TARGET -e CMAKE_BUILD_PARALLEL_LEVEL debian:bookworm bash -euc '
+            bash ci/install-debian-build-deps.sh --refresh-and-install libgtest-dev
+            bash ci/install-debian-build-deps.sh
+            git config --global --add safe.directory /src
+            git config --global --add safe.directory /src/opencpn-libs
+            g++ -std=c++20 -O1 -Iinclude $(wx-config --cxxflags) -DWR_TEST_SHORELINE_DATA=\"data/shoreline\" test/OsmTiles_tests.cpp src/ShorelineDataset.cpp src/SystemMemory.cpp -lgtest_main -lgtest -pthread -lz $(wx-config --libs base) -o osm-tests
+            cmake -S . -B build -G Ninja -DWR_OSM_SHORELINE=ON -DWEATHER_ROUTING_STANDALONE_API=ON -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --target package
+          '
+          docker commit builder osm-test-host
+      - name: Run nine shoreline tests without network
+        run: |
+          docker run --rm --network none -v "$PWD:/src" -w /src -e WR_TEST_OSM_CACHE=/src/tiles osm-test-host ./osm-tests --gtest_output=xml:tests.xml
+      - name: Check platform, embed metadata and verify import package
+        run: |
+          mkdir packages
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, subprocess, sys, tarfile, xml.etree.ElementTree as ET
+          root = Path('build')
+          package, = root.glob('weather_routing_pi-*.tar.gz')
+          xml, = root.glob('weather_routing_pi-*.xml')
+          tree = ET.parse(xml)
+          node = tree.getroot()
+          sha = Path('SOURCE.txt').read_text().strip()
+          node.find('summary').text = 'Experimental OSM shoreline build ' + sha[:8]
+          node.find('source').text = 'https://github.com/haipule/weather_routing_pi/tree/' + sha
+          node.find('tarball-url').text = ''
+          meta=Path('packages')/xml.name
+          tree.write(meta, encoding='utf-8', xml_declaration=True)
+          out = Path('packages') / (package.name[:-7] + '-osm-' + sha[:8] + '.tar.gz')
+          subprocess.run([sys.executable,'ci/embed-package-metadata.py',package,meta,out],check=True)
+          subprocess.run([sys.executable,'ci/verify-shoreline-package.py',out],check=True)
+          with tarfile.open(out) as archive:
+              plugin, = [f for f in archive if f.isfile() and f.name.endswith('weather_routing_pi.so')]
+              data=archive.extractfile(plugin).read()
+              assert b'osm-2026.12' in data
+              assert data[:6]==b'\x7fELF\x02\x01'
+              assert int.from_bytes(data[18:20],'little')=={'x86_64':62,'aarch64':183}['${{ matrix.arch }}']
+          Path('packages/SHA256SUMS').write_text(hashlib.sha256(out.read_bytes()).hexdigest()+'  '+out.name+'\n')
+          PY
+          python3 ci/verify-package-abi.py packages --target "$OCPN_TARGET"
+          cp SOURCE.txt tests.xml packages/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weather-routing-osm-debian12-${{ matrix.arch }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 7
