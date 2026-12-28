@@ -1,4 +1,4 @@
-name: OSM Debian packages
+name: OSM Linux packages
 on:
   push:
     branches: [ci/fork-actions]
@@ -15,10 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, target: bookworm, arch: x86_64}
-          - {os: ubuntu-24.04-arm, target: bookworm-arm64, arch: aarch64}
+          - {os: ubuntu-24.04, target: bookworm, image: "debian:bookworm", arch: x86_64}
+          - {os: ubuntu-24.04-arm, target: bookworm-arm64, image: "debian:bookworm", arch: aarch64}
+          - {os: ubuntu-24.04, target: noble, image: 'ubuntu:24.04', arch: x86_64}
     runs-on: ${{ matrix.os }}
-    name: Debian 12 ${{ matrix.arch }}
+    name: ${{ matrix.target }} ${{ matrix.arch }}
     timeout-minutes: 60
     env:
       OCPN_TARGET: ${{ matrix.target }}
@@ -48,7 +49,7 @@ jobs:
           PY
       - name: Build native plugin and offline test binary
         run: |
-          docker run --name builder -v "$PWD:/src" -w /src -e WX_VER -e BUILD_GTK3 -e WEATHER_ROUTING_API_HEADER_VERSION -e OCPN_TARGET -e CMAKE_BUILD_PARALLEL_LEVEL debian:bookworm bash -euc '
+          docker run --name builder -v "$PWD:/src" -w /src -e WX_VER -e BUILD_GTK3 -e WEATHER_ROUTING_API_HEADER_VERSION -e OCPN_TARGET -e CMAKE_BUILD_PARALLEL_LEVEL ${{ matrix.image }} bash -euc '
             bash ci/install-debian-build-deps.sh --refresh-and-install libgtest-dev
             bash ci/install-debian-build-deps.sh
             git config --global --add safe.directory /src
@@ -97,7 +98,7 @@ jobs:
           cp SOURCE.txt tests.xml packages/
       - uses: actions/upload-artifact@v6
         with:
-          name: weather-routing-osm-debian12-${{ matrix.arch }}
+          name: weather-routing-osm-${{ matrix.target }}-${{ matrix.arch }}
           path: packages/
           if-no-files-found: error
           retention-days: 7
